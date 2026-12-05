@@ -1,354 +1,367 @@
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
-#define INTERNAL_NODE_CODE '\0'
-#define EXTENDED_ASCII_SET_SIZE 256
-#define HUFFMAN_LEFT_TRAVERSAL_CODE 0
-#define HUFFMAN_RIGHT_TRAVERSAL_CODE 1
-#define NOW_ON_LEAF_NODE 0
-#define NOW_ON_INTERNAL_NODE 1
+#define SYMBOLS 256
+#define MAGIC "HUF1"
 
-typedef struct SymbolCodeNode{
-    unsigned int code;
-    int bitCount;
-}SymbolCodeNode;
-typedef struct HuffmanNode{
-    SymbolCodeNode *symbolCodeNode;
+typedef struct Node {
+    uint64_t frequency;
     unsigned char symbol;
-    int frequency;
-    struct HuffmanNode *left, *right;
-    struct HuffmanNode *next;
-}HuffmanNode;
+    int is_leaf;
+    struct Node *left;
+    struct Node *right;
+    struct Node *next;
+} Node;
 
-void insertHuffmanNode(HuffmanNode *newNode, HuffmanNode *dummy);
-void printHuffmanNodeLinkedList(HuffmanNode *dummy);
-void printTree(HuffmanNode *root, int depth);
-HuffmanNode *createLinkedList(int symbolFrequencies[]);
-HuffmanNode *createHuffmanNode(unsigned char symbol, int frequency);
-HuffmanNode *createHuffmanTree(HuffmanNode *dummy);
-HuffmanNode *popHuffmanNode(HuffmanNode *dummy);
-void writeBit(FILE *file, int bit);
-void flushBuffer(FILE *file);
-int insertSymbolCodes(SymbolCodeNode *symbolCodes[], HuffmanNode *root);
-void printSymbolCodes(SymbolCodeNode *symbolCodes[]);
-void printSymbolFrequencies(int symbolFrequencies[]);
-void ensureProperUsage(int argc, char *argv[]);
-void encodeFile(char *readFileName, HuffmanNode *root);
-void readFrequencies(int symbolFrequencies[], char *fileName);
-void decodeFile(FILE *readFile, HuffmanNode *root);
-FILE *safefopen(char *fileName, char *method);
-void printBinary(unsigned int n, int length);
+typedef struct Code {
+    unsigned char bits[SYMBOLS];
+    unsigned length;
+} Code;
 
-int linkedListLength = 0;
-int bitCount = 0;
-unsigned char buffer = 0;
-int symbolFrequencies[EXTENDED_ASCII_SET_SIZE] = {0};
-SymbolCodeNode *symbolCodes[EXTENDED_ASCII_SET_SIZE] = {NULL};
-int totalBitCount = 0;
-
-// expected argv: [exe-name] [encode/decode] [file-name]
-int main(int argc, char *argv[]) {
-    clock_t start, end;
-    double cpu_time_used;
-    start = clock();
-
-    ensureProperUsage(argc, argv);
-    char *fileName = argv[2];
-    char *usage = argv[1];
-    FILE *readFile;
-
-    if (strcmp(usage, "encode") == 0){
-        readFrequencies(symbolFrequencies, fileName);
-    }else{
-        readFile = safefopen(fileName, "rb");
-        fread(symbolFrequencies, sizeof(int), 256, readFile);
-    }
-
-    HuffmanNode *dummy = createLinkedList(symbolFrequencies);
-    HuffmanNode *root = createHuffmanTree(dummy);
-    insertSymbolCodes(symbolCodes, root);
-
-    if (strcmp(usage, "encode") == 0){
-        encodeFile(fileName, root);
-    }else{
-        decodeFile(readFile, root);
-        fclose(readFile);
-    }
-
-    end = clock();
-    cpu_time_used = ((double) (end - start)) / CLOCKS_PER_SEC;
-    printf("%s took %f seconds to execute.\n", argv[0], cpu_time_used);
+static void free_tree(Node *node)
+{
+    if (node == NULL) return;
+    free_tree(node->left);
+    free_tree(node->right);
+    free(node);
 }
 
-FILE *safefopen(char *fileName, char *method)
+static void free_list(Node *list)
 {
-    FILE *file = fopen(fileName, method);
-    if (file == NULL){
-        fprintf(stderr, "Error opening file [%s]\n", fileName);
-        exit(1);
+    while (list != NULL) {
+        Node *next = list->next;
+        free_tree(list);
+        list = next;
     }
-    return file;
 }
 
-void decodeFile(FILE *readFile, HuffmanNode *root)
+static Node *new_node(uint64_t frequency, unsigned char symbol, int is_leaf,
+                      Node *left, Node *right)
 {
-    FILE *outputFile = safefopen("decoded_output.txt", "w");
-    HuffmanNode *node = root;
-    int bitShiftN, bit, bitsRemaining;
-    unsigned c;
-    bitsRemaining = totalBitCount;
+    Node *node = malloc(sizeof(*node));
+    if (node == NULL) return NULL;
+    node->frequency = frequency;
+    node->symbol = symbol;
+    node->is_leaf = is_leaf;
+    node->left = left;
+    node->right = right;
+    node->next = NULL;
+    return node;
+}
 
-    while ((c = fgetc(readFile)) != EOF){
-        if (bitsRemaining < 8){
-            c = c >> 8 - bitsRemaining;
-            bitShiftN = bitsRemaining-1;
-        }else{
-            bitShiftN = 7;
+/* Insert after equal-frequency nodes to make tree construction deterministic. */
+static void insert_node(Node **list, Node *node)
+{
+    while (*list != NULL && (*list)->frequency <= node->frequency)
+        list = &(*list)->next;
+    node->next = *list;
+    *list = node;
+}
+
+static Node *pop_node(Node **list)
+{
+    Node *node = *list;
+    *list = node->next;
+    node->next = NULL;
+    return node;
+}
+
+static Node *build_tree(const uint64_t frequencies[SYMBOLS])
+{
+    Node *list = NULL;
+    for (unsigned i = 0; i < SYMBOLS; ++i) {
+        if (frequencies[i] == 0) continue;
+        Node *node = new_node(frequencies[i], (unsigned char)i, 1, NULL, NULL);
+        if (node == NULL) {
+            free_list(list);
+            return NULL;
         }
-        while (bitShiftN >= 0){
-            bit = (c >> bitShiftN) & 1;
-            if (bit == 0){
-                node = node->left;
-            }else{
-                node = node->right;
-            }
-            if (!node->left){
-                fputc(node->symbol, outputFile);
-                node = root;
-            }
-            bitShiftN--;
-            bitsRemaining--;
+        insert_node(&list, node);
+    }
+
+    while (list != NULL && list->next != NULL) {
+        Node *left = pop_node(&list);
+        Node *right = pop_node(&list);
+        Node *parent = new_node(left->frequency + right->frequency, 0, 0,
+                                left, right);
+        if (parent == NULL) {
+            free_tree(left);
+            free_tree(right);
+            free_list(list);
+            return NULL;
         }
+        insert_node(&list, parent);
     }
+    return list;
 }
 
-void readFrequencies(int symbolFrequencies[], char *fileName)
+static void make_codes(const Node *node, Code codes[SYMBOLS],
+                       unsigned char path[SYMBOLS], unsigned depth)
 {
-    FILE *file = safefopen(fileName, "r");
-    int c;
-    while ((c = fgetc(file)) != EOF){
-        symbolFrequencies[c]++;
-    }
-}
-
-void encodeFile(char *readFileName, HuffmanNode *root)
-{
-    char writeFileName[] = {"output.txt"};
-    FILE *writeFile = safefopen(writeFileName, "wb");
-    // Write entire symbolFrequencies array to file (4 bytes for each frequency)
-    fwrite(symbolFrequencies, sizeof(int), EXTENDED_ASCII_SET_SIZE, writeFile); 
-
-    FILE *readFile = safefopen(readFileName, "r");
-    
-    int c, i;
-    int symbolCode;
-    while ((c = fgetc(readFile)) != EOF){
-        symbolCode = symbolCodes[c]->code;
-        for (i = symbolCodes[c]->bitCount-1; i >= 0; i--){
-            writeBit(writeFile, (symbolCode >> i) & 1);
-        }
-    }
-    flushBuffer(writeFile);
-
-    fclose(readFile);
-    fclose(writeFile);
-}
-
-void ensureProperUsage(int argc, char *argv[])
-{
-    if (argc != 3){
-        fprintf(stderr, "Proper usage: %s [encode/decode] [file-name]\n", argv[0]);
-        exit(1);
-    }
-    if (strcmp(argv[1], "encode") != 0 && strcmp(argv[1], "decode") != 0){
-        fprintf(stderr, "Unknown command: %s\nProper usage: %s [encode/decode] [file-name]\n", argv[1], argv[0]);
-        exit(1);
-    }
-    FILE *file = safefopen(argv[2], "r");
-    fclose(file);
-}
-
-void printBinary(unsigned int n, int length) {
-    for (int i = length-1; i >= 0; i--) {
-        putchar((n & (1u << i)) ? '1' : '0');
-    }
-}
-
-void printSymbolCodes(SymbolCodeNode *symbolCodes[])
-{
-    printf("total bit count: %d\n", totalBitCount);
-    for (int i = 0; i < EXTENDED_ASCII_SET_SIZE; i++){
-        if (symbolCodes[i]){
-            printf("bitcount: %d\t%c: ", symbolCodes[i]->bitCount, i);
-            printBinary(symbolCodes[i]->code, symbolCodes[i]->bitCount);
-            printf("\tfreq: %d\n", symbolFrequencies[i]);
-        }
-    }
-}
-
-void printSymbolFrequencies(int symbolFrequencies[]){
-    for (int i = 0; i < EXTENDED_ASCII_SET_SIZE; i++){
-        if (symbolFrequencies[i] > 0){
-            printf("%c: %d\n", i, symbolFrequencies[i]);
-        }
-    }
-}
-
-int insertSymbolCodes(SymbolCodeNode *symbolCodes[], HuffmanNode *root)
-{
-    int result;
-    if (!root){
-        return NOW_ON_LEAF_NODE;
-    }
-    if (root->left){
-        root->left->symbolCodeNode->code = root->symbolCodeNode->code << 1;
-        root->left->symbolCodeNode->bitCount = root->symbolCodeNode->bitCount+1;
-    }
-    if (root->right){
-        root->right->symbolCodeNode->code = root->symbolCodeNode->code << 1;
-        root->right->symbolCodeNode->code |= HUFFMAN_RIGHT_TRAVERSAL_CODE;
-        root->right->symbolCodeNode->bitCount = root->symbolCodeNode->bitCount+1;
-    }
-    result = insertSymbolCodes(symbolCodes, root->left);
-    if (result == NOW_ON_LEAF_NODE){
-        symbolCodes[root->symbol] = root->symbolCodeNode;
-        totalBitCount += symbolFrequencies[root->symbol] * root->symbolCodeNode->bitCount;
-        return NOW_ON_INTERNAL_NODE;
-    }
-    result = insertSymbolCodes(symbolCodes, root->right);
-}
-
-void writeBit(FILE *file, int bit)
-{   
-    buffer = (buffer << 1) | (bit & 1);
-    bitCount++;
-    if (bitCount == 8){
-        fputc(buffer, file);
-        bitCount = 0;
-        buffer = 0;
-    }
-}
-
-void flushBuffer(FILE *file)
-{
-    if (bitCount > 0){
-        buffer <<= 8 - bitCount;
-        fputc(buffer, file);
-        bitCount = 0;
-        buffer = 0;
-    }
-}
-
-#define PRINT_TREE_INDENT_STEP 4
-
-void printTree(HuffmanNode *root, int depth) {
-    if (root == NULL) {
+    if (node == NULL) return;
+    if (node->is_leaf) {
+        Code *code = &codes[node->symbol];
+        code->length = depth == 0 ? 1 : depth;
+        if (depth == 0) code->bits[0] = 0;
+        else memcpy(code->bits, path, depth);
         return;
     }
-    printTree(root->right, depth + 1);
-    for (int i = 0; i < depth * PRINT_TREE_INDENT_STEP; i++) {
-        printf(" ");
-    }
-    if (root->symbol != '\0') {
-        printf("%c(%d)\n", root->symbol, root->frequency);
-    } else {
-        printf("*(%d)\n", root->frequency);
-    }
-    printTree(root->left, depth + 1);
+    path[depth] = 0;
+    make_codes(node->left, codes, path, depth + 1);
+    path[depth] = 1;
+    make_codes(node->right, codes, path, depth + 1);
 }
 
-
-HuffmanNode *popHuffmanNode(HuffmanNode *dummy)
+static int write_u64(FILE *file, uint64_t value)
 {
-    if (linkedListLength < 1){
-        fprintf(stderr, "cannot pop, empty linked list\n");
-        exit(1);
+    for (unsigned i = 0; i < 8; ++i) {
+        if (fputc((int)(value & 0xff), file) == EOF) return 0;
+        value >>= 8;
     }
-    HuffmanNode *temp = dummy->next;
-    dummy->next = temp->next;
-    linkedListLength--;
-    return temp;
+    return 1;
 }
 
-HuffmanNode *createHuffmanTree(HuffmanNode *dummy)
+static int read_u64(FILE *file, uint64_t *value)
 {
-    HuffmanNode *newInternalNode, *node1, *node2;
-    int sumNodeFrequencies;
-    while (linkedListLength > 1){
-        node1 = popHuffmanNode(dummy);
-        node2 = popHuffmanNode(dummy);
-        sumNodeFrequencies = node1->frequency + node2->frequency;
-        newInternalNode = createHuffmanNode(INTERNAL_NODE_CODE, sumNodeFrequencies);
-        newInternalNode->left = node1;
-        newInternalNode->right = node2;
-        insertHuffmanNode(newInternalNode, dummy);
+    *value = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        int byte = fgetc(file);
+        if (byte == EOF) return 0;
+        *value |= (uint64_t)(unsigned)byte << (8 * i);
     }
-    return dummy->next;
+    return 1;
 }
 
-void printHuffmanNodeLinkedList(HuffmanNode *dummy)
+static int count_bits(const uint64_t frequencies[SYMBOLS],
+                      const Code codes[SYMBOLS], uint64_t *bit_count)
 {
-    HuffmanNode *node = dummy->next;
-    while (node){
-        printf("symbol: %d, frequency: %d\n", node->symbol, node->frequency);
-        node = node->next;
+    *bit_count = 0;
+    for (unsigned i = 0; i < SYMBOLS; ++i) {
+        unsigned length = codes[i].length;
+        if (length != 0 && frequencies[i] > (UINT64_MAX - *bit_count) / length)
+            return 0;
+        *bit_count += frequencies[i] * length;
     }
+    return 1;
 }
 
-void insertHuffmanNode(HuffmanNode *newNode, HuffmanNode *dummy)
+static int write_header(FILE *file, const uint64_t frequencies[SYMBOLS],
+                        uint64_t bit_count)
 {
-    int currentFrequency = newNode->frequency;
-    HuffmanNode *prev = dummy;
-    HuffmanNode *cur = dummy->next;
-    
-    while (cur && currentFrequency > cur->frequency){
-        prev = cur;
-        cur = cur->next;
-    }
-    
-    prev->next = newNode;
-    newNode->next = cur;
-    linkedListLength++;
+    if (fwrite(MAGIC, 1, 4, file) != 4) return 0;
+    if (!write_u64(file, bit_count)) return 0;
+    for (unsigned i = 0; i < SYMBOLS; ++i)
+        if (!write_u64(file, frequencies[i])) return 0;
+    return 1;
 }
 
-HuffmanNode *createLinkedList(int symbolFrequencies[])
+static int read_header(FILE *file, uint64_t frequencies[SYMBOLS],
+                       uint64_t *total, uint64_t *bit_count)
 {
-    HuffmanNode *dummy = createHuffmanNode(INTERNAL_NODE_CODE, 0);
-    HuffmanNode *newNode;
-    int currentFrequency;
-    for (int i = 0; i < EXTENDED_ASCII_SET_SIZE; i++){
-        currentFrequency = symbolFrequencies[i];
-        if (currentFrequency > 0){
-            newNode = createHuffmanNode(i, currentFrequency);
-            insertHuffmanNode(newNode, dummy);
+    char magic[4];
+    if (fread(magic, 1, 4, file) != 4 || memcmp(magic, MAGIC, 4) != 0)
+        return 0;
+    if (!read_u64(file, bit_count)) return 0;
+    *total = 0;
+    for (unsigned i = 0; i < SYMBOLS; ++i) {
+        if (!read_u64(file, &frequencies[i]) || UINT64_MAX - *total < frequencies[i])
+            return 0;
+        *total += frequencies[i];
+    }
+    return 1;
+}
+
+static int same_file(const char *input, const char *output)
+{
+    struct stat a, b;
+    return stat(input, &a) == 0 && stat(output, &b) == 0 &&
+           a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+static int encode(FILE *input, const char *output_path)
+{
+    uint64_t frequencies[SYMBOLS] = {0};
+    uint64_t remaining[SYMBOLS];
+    Code codes[SYMBOLS] = {0};
+    unsigned char path[SYMBOLS];
+    int byte, ok = 1;
+
+    while ((byte = fgetc(input)) != EOF) {
+        if (frequencies[byte] == UINT64_MAX) {
+            fprintf(stderr, "Input is too large for the archive format.\n");
+            return 0;
+        }
+        ++frequencies[byte];
+    }
+    if (ferror(input) || fseek(input, 0, SEEK_SET) != 0) {
+        perror("Reading input");
+        return 0;
+    }
+
+    Node *tree = build_tree(frequencies);
+    if (tree == NULL) {
+        uint64_t total = 0;
+        for (unsigned i = 0; i < SYMBOLS; ++i) total += frequencies[i];
+        if (total != 0) {
+            fprintf(stderr, "Out of memory building Huffman tree.\n");
+            return 0;
         }
     }
-    return dummy;
+    make_codes(tree, codes, path, 0);
+    uint64_t bit_count;
+    if (!count_bits(frequencies, codes, &bit_count)) {
+        fprintf(stderr, "Encoded data exceeds the archive format limit.\n");
+        free_tree(tree);
+        return 0;
+    }
+    memcpy(remaining, frequencies, sizeof(remaining));
+
+    FILE *output = fopen(output_path, "wb");
+    if (output == NULL) {
+        perror(output_path);
+        free_tree(tree);
+        return 0;
+    }
+    ok = write_header(output, frequencies, bit_count);
+    unsigned char buffer = 0;
+    unsigned used = 0;
+    while (ok && (byte = fgetc(input)) != EOF) {
+        if (remaining[byte] == 0) {
+            fprintf(stderr, "Input changed while encoding.\n");
+            ok = 0;
+            break;
+        }
+        --remaining[byte];
+        const Code *code = &codes[byte];
+        for (unsigned i = 0; ok && i < code->length; ++i) {
+            buffer = (unsigned char)((buffer << 1) | code->bits[i]);
+            if (++used == 8) {
+                ok = fputc(buffer, output) != EOF;
+                buffer = 0;
+                used = 0;
+            }
+        }
+    }
+    if (ferror(input)) ok = 0;
+    for (unsigned i = 0; i < SYMBOLS; ++i)
+        if (remaining[i] != 0) ok = 0;
+    if (ok && used != 0)
+        ok = fputc((int)(buffer << (8 - used)), output) != EOF;
+    if (fclose(output) != 0) ok = 0;
+    if (!ok) fprintf(stderr, "Encoding failed; output may be incomplete.\n");
+    free_tree(tree);
+    return ok;
 }
 
-HuffmanNode *createHuffmanNode(unsigned char symbol, int frequency)
+static int decode(FILE *input, const char *output_path)
 {
-    SymbolCodeNode *symbolCodeNode = malloc(sizeof(SymbolCodeNode));
-    if (!symbolCodeNode) {
-        fprintf(stderr, "Memory allocation failed for SymbolCodeNode\n");
-        exit(1);
+    uint64_t frequencies[SYMBOLS], remaining[SYMBOLS], total, bit_count;
+    if (!read_header(input, frequencies, &total, &bit_count)) {
+        fprintf(stderr, "Invalid or incomplete HUF1 header.\n");
+        return 0;
     }
-    symbolCodeNode->bitCount = 0;
-    symbolCodeNode->code = 0;
+    Node *tree = build_tree(frequencies);
+    if (total != 0 && tree == NULL) {
+        fprintf(stderr, "Out of memory building Huffman tree.\n");
+        return 0;
+    }
+    Code codes[SYMBOLS] = {0};
+    unsigned char path[SYMBOLS];
+    uint64_t expected_bits;
+    make_codes(tree, codes, path, 0);
+    if (!count_bits(frequencies, codes, &expected_bits) ||
+        expected_bits != bit_count) {
+        fprintf(stderr, "Invalid encoded-bit count in HUF1 header.\n");
+        free_tree(tree);
+        return 0;
+    }
+    memcpy(remaining, frequencies, sizeof(remaining));
+    FILE *output = fopen(output_path, "wb");
+    if (output == NULL) {
+        perror(output_path);
+        free_tree(tree);
+        return 0;
+    }
 
-    HuffmanNode *huffmanNode = malloc(sizeof(HuffmanNode));
-    if (!huffmanNode) {
-        fprintf(stderr, "Memory allocation failed for HuffmanNode\n");
-        exit(1);
+    int ok = 1;
+    uint64_t produced = 0;
+    uint64_t consumed = 0;
+    const Node *node = tree;
+    while (ok && produced < total) {
+        int byte = fgetc(input);
+        if (byte == EOF) { ok = 0; break; }
+        for (int bit = 7; bit >= 0; --bit) {
+            if (consumed == bit_count) { ok = 0; break; }
+            ++consumed;
+            int value = (byte >> bit) & 1;
+            if (tree->is_leaf) {
+                if (value != 0) { ok = 0; break; }
+                node = tree;
+            } else {
+                node = value ? node->right : node->left;
+                if (node == NULL) { ok = 0; break; }
+            }
+            if (node->is_leaf) {
+                if (remaining[node->symbol] == 0 ||
+                    fputc(node->symbol, output) == EOF) {
+                    ok = 0;
+                    break;
+                }
+                --remaining[node->symbol];
+                ++produced;
+                node = tree;
+                if (produced == total) {
+                    if ((byte & ((1u << bit) - 1u)) != 0) ok = 0;
+                    break;
+                }
+            }
+        }
     }
-    huffmanNode->symbolCodeNode = symbolCodeNode;
-    huffmanNode->symbol = symbol;
-    huffmanNode->frequency = frequency;
-    huffmanNode->left = NULL;
-    huffmanNode->right = NULL;
-    huffmanNode->next = NULL;
-    
-    return huffmanNode;
+    if (consumed != bit_count) ok = 0;
+    if (ok) {
+        int extra = fgetc(input);
+        if (extra != EOF || ferror(input)) ok = 0;
+    }
+    for (unsigned i = 0; i < SYMBOLS; ++i)
+        if (remaining[i] != 0) ok = 0;
+    if (fclose(output) != 0) ok = 0;
+    if (!ok) fprintf(stderr, "Invalid or incomplete Huffman data.\n");
+    free_tree(tree);
+    return ok;
+}
+
+int main(int argc, char *argv[])
+{
+    if (argc != 3 && argc != 4) {
+        fprintf(stderr, "Usage: %s encode|decode input-file [output-file]\n", argv[0]);
+        return 1;
+    }
+    int encoding = strcmp(argv[1], "encode") == 0;
+    if (!encoding && strcmp(argv[1], "decode") != 0) {
+        fprintf(stderr, "Unknown operation: %s\n", argv[1]);
+        return 1;
+    }
+    const char *output_path = argc == 4 ? argv[3] :
+                              encoding ? "output.txt" : "decoded_output.txt";
+    FILE *input = fopen(argv[2], "rb");
+    if (input == NULL) {
+        perror(argv[2]);
+        return 1;
+    }
+    if (same_file(argv[2], output_path)) {
+        fprintf(stderr, "Input and output refer to the same file.\n");
+        fclose(input);
+        return 1;
+    }
+    clock_t start = clock();
+    int ok = encoding ? encode(input, output_path) : decode(input, output_path);
+    if (fclose(input) != 0) ok = 0;
+    if (ok)
+        printf("%s took %.6f seconds to execute.\n", argv[0],
+               (double)(clock() - start) / CLOCKS_PER_SEC);
+    return ok ? 0 : 1;
 }
